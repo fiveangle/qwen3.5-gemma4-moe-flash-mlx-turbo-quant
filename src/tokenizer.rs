@@ -15,6 +15,10 @@ impl QwenTokenizer {
                 .map_err(|e| anyhow::anyhow!("tokenizer load error: {}", e))?;
 
         let mut env = minijinja::Environment::new();
+        // HuggingFace chat templates use Python-style methods like `.get(...)`
+        // which minijinja doesn't implement natively. The pycompat callback
+        // adds them.
+        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         let template_path = path.join("chat_template.jinja");
         if template_path.exists() {
             let template = std::fs::read_to_string(&template_path)?;
@@ -60,6 +64,17 @@ impl QwenTokenizer {
             .map_err(|e| anyhow::anyhow!("tokenizer decode failed: {}", e))
     }
 
+    /// Decode without stripping special tokens. Callers (CLI / server tool
+    /// parser) are responsible for hiding the markers they don't care about.
+    /// The tool-call markers `<|tool_call>` / `<tool_call|>` are themselves
+    /// special tokens that the model emits around function calls, so we need
+    /// this path to see them at all.
+    pub fn decode_full(&self, ids: &[u32]) -> anyhow::Result<String> {
+        self.tokenizer
+            .decode(ids, false)
+            .map_err(|e| anyhow::anyhow!("tokenizer decode failed: {}", e))
+    }
+
     pub fn apply_chat_template(&self, messages: &[ChatMessage]) -> Result<String> {
         if self.chat_env.get_template("chat").is_err() {
             // Fallback: simple ChatML format
@@ -81,6 +96,29 @@ impl QwenTokenizer {
             bos_token => "<bos>",
             eos_token => "<eos>",
         })?;
+        Ok(rendered)
+    }
+
+    /// Render the chat template from a pre-built JSON context. Lets callers
+    /// pass `tools`, `tool_calls`, `tool_call_id`, etc. without extending
+    /// `ChatMessage`. The caller is responsible for providing `messages`;
+    /// `add_generation_prompt`, `bos_token`, and `eos_token` are added if absent.
+    pub fn apply_chat_template_json(&self, ctx: serde_json::Value) -> Result<String> {
+        let template = self
+            .chat_env
+            .get_template("chat")
+            .map_err(|_| anyhow::anyhow!("chat template not available"))?;
+
+        let mut ctx = ctx;
+        if let serde_json::Value::Object(map) = &mut ctx {
+            map.entry("add_generation_prompt")
+                .or_insert(serde_json::Value::Bool(true));
+            map.entry("bos_token")
+                .or_insert(serde_json::Value::String("<bos>".into()));
+            map.entry("eos_token")
+                .or_insert(serde_json::Value::String("<eos>".into()));
+        }
+        let rendered = template.render(ctx)?;
         Ok(rendered)
     }
 

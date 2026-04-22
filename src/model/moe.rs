@@ -14,6 +14,7 @@ use crate::perf::PerfStats;
 
 /// Co-occurrence predictor: predicts next layer's experts from current layer's actual routing.
 /// Built from calibration data. At inference, a table lookup replaces the GPU router projection.
+#[derive(Clone)]
 pub struct CooccurrencePredictor {
     /// cooccur[layer_pair][expert_i * num_experts + expert_j] = P(j at L+1 | i at L)
     /// layer_pair index = source layer (0..num_layers-1)

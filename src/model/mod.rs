@@ -433,6 +433,21 @@ impl Model {
         tp: Option<&RefCell<TransitionProfiler>>,
     ) -> Result<Array, Exception> {
         let out = self.model.forward(input_ids, cache, mem, perf, speculate, tp)?;
+        // We only ever sample from the last position, so project just that
+        // position through the lm_head. This avoids materializing an
+        // [1, N, vocab_size] tensor during prefill — on Gemma 4 (vocab=262144)
+        // that tensor exceeds Metal's per-buffer cap (~20 GB on M4) for prompts
+        // longer than ~20K tokens, even though the other N-1 logit vectors would
+        // be discarded immediately.
+        let out = {
+            let seq_len = out.dim(1);
+            if seq_len > 1 {
+                let last_idx = Array::from_slice(&[seq_len - 1], &[1]);
+                mlx_rs::ops::indexing::take_axis(&out, &last_idx, 1)?
+            } else {
+                out
+            }
+        };
         let logits = if self.tie_word_embeddings {
             match self.model.model_type {
                 ModelType::Qwen => {

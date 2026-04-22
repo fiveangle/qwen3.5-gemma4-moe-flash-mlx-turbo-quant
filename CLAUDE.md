@@ -51,6 +51,30 @@ cargo build --release
 #   --no-kv-quant     Disable KV cache quantization (plain bf16)
 ```
 
+## Serving (OpenAI-compatible HTTP)
+
+Long-running mode that loads the model once and serves many requests.
+
+```bash
+./target/release/flash-moe serve \
+  --model-path ./split_gemma4_ud3 \
+  --tokenizer-path ./split_gemma4_ud3 \
+  --host 127.0.0.1 --port 8088 \
+  --default-max-tokens 512
+```
+
+Endpoints: `GET /v1/models`, `POST /v1/chat/completions` (streaming via `stream:true`, SSE), `GET /health`.
+
+Supports OpenAI `tools` / `tool_calls` / `tool` messages — Gemma 4's chat template handles them natively. The streaming parser splits model output into text deltas and tool-call records around `<|tool_call>...<tool_call|>` markers and silently drops `<|channel>thought\n...<channel|>` blocks. `image_url` content parts are rejected with HTTP 400 (text-only model). Concurrency: requests are serialized through a single generation thread (MLX/Metal arrays aren't `Send`).
+
+Useful env vars:
+- `FLASH_TRACE_RAW=1` — print raw model output (incl. special tokens) to stderr per delta. Diagnostic only.
+- `FLASH_DEBUG_PROMPT=1` — "sane" per-request stderr summary: rendered-prompt char length, head/tail 200 chars, tokenized count, completion summary. Safe to leave on for day-to-day.
+- `FLASH_DEBUG_YOLO=<dir>` — "yolo" full per-request dump to `<dir>/req-<ts>-<id>.log`: raw inbound JSON + headers (`authorization`/`cookie` redacted), rendered prompt, full token-id list, every raw model delta, every parsed worker event, every outbound SSE frame, final response body. Independent of the sane tier. Expect megabytes per request; off by default.
+- `FLASH_PREFILL_CHUNK=<n>` — prefill chunk size in tokens (default 2048). Bounds per-layer SDPA attention-score tensor at `[chunk × (cache+chunk) × heads × 4 bytes]`, which otherwise OOMs Metal's ~20 GB per-buffer cap at long contexts.
+
+Point harnesses (opencode, aider) at `http://127.0.0.1:8088/v1` with model name `flash-moe` (or whatever you pass to `--model-id`).
+
 ## Architecture
 
 ### `src/`
