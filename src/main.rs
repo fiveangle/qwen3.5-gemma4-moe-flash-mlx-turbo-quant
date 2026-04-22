@@ -5,6 +5,8 @@ mod ffi;
 mod memory;
 mod model;
 mod perf;
+mod runtime;
+mod server;
 mod splitter;
 mod tokenizer;
 
@@ -31,6 +33,32 @@ enum Command {
         /// Expert file format (only "ecb" is supported)
         #[arg(long, default_value = "ecb")]
         format: String,
+    },
+    /// Run as an OpenAI-compatible HTTP server
+    Serve {
+        #[arg(long, default_value = "./split_gemma4")]
+        model_path: PathBuf,
+        #[arg(long, default_value = "./split_gemma4")]
+        tokenizer_path: PathBuf,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        #[arg(long, default_value_t = 1024)]
+        default_max_tokens: usize,
+        /// Model ID advertised at /v1/models (default: "flash-moe")
+        #[arg(long)]
+        model_id: Option<String>,
+        #[arg(long)]
+        warm_experts: Option<PathBuf>,
+        #[arg(long, default_value = "3")]
+        kv_quant_bits: Option<u8>,
+        #[arg(long)]
+        no_kv_quant: bool,
+        #[arg(long)]
+        no_speculate: bool,
+        #[arg(long)]
+        warm_set: bool,
     },
     /// Generate text from a prompt
     Generate {
@@ -95,17 +123,21 @@ fn main() -> anyhow::Result<()> {
             calibrate,
         } => {
             let kv_quant_bits = if no_kv_quant { None } else { kv_quant_bits };
-            // Load config
-            let config_path = model_path.join("config.json");
-            let (args, quant) = config::TextModelArgs::from_config_file(&config_path)?;
 
-            // Load tokenizer
-            eprintln!("Loading tokenizer from {}...", tokenizer_path.display());
-            let tokenizer = tokenizer::QwenTokenizer::from_dir(&tokenizer_path)?;
+            let mut rt = runtime::load_runtime(&runtime::LoadOptions {
+                model_path: model_path.clone(),
+                tokenizer_path: tokenizer_path.clone(),
+                warm_experts,
+                warm_set,
+                kv_quant_bits,
+                no_speculate: no_speculate || calibrate.is_some(),
+                skip_cooccur: calibrate.is_some(),
+            })?;
 
-            // Apply chat template
-            let is_gemma4 = args.model_type() == config::ModelType::Gemma4;
-            let chat_prompt = tokenizer
+            // Apply chat template to the prompt
+            let is_gemma4 = rt.args.model_type() == config::ModelType::Gemma4;
+            let chat_prompt = rt
+                .tokenizer
                 .apply_chat_template(&[tokenizer::ChatMessage {
                     role: "user".to_string(),
                     content: prompt.clone(),
@@ -118,109 +150,66 @@ fn main() -> anyhow::Result<()> {
                     }
                 });
 
-            // Create ExpertMemoryManager — mmaps expert files, used for on-demand loading
-            let expert_dir = model_path.join("experts");
-            eprintln!("Mapping expert files from {}...", expert_dir.display());
-            let mut mem_mgr = memory::ExpertMemoryManager::new(&expert_dir, args.num_hidden_layers)?;
-
-            // Load model FIRST (resident weights only — no expert arrays).
-            // This allocates 2.76 GB of Metal buffers. Loading before warm set
-            // prefetch ensures madvise pages aren't evicted by weight allocation.
-            eprintln!("Loading model from {}...", model_path.display());
-            let mut model = model::load_model(&model_path, &args, quant.as_ref())?;
-
-            // Prefetch warm set into page cache AFTER model loading
-            let warm_path = warm_experts
-                .or_else(|| {
-                    let auto = model_path.join("warm_experts.json");
-                    if auto.exists() { Some(auto) } else { None }
-                });
-
-            if let Some(wp) = warm_path.filter(|_| warm_set) {
-                eprintln!("Prefetching warm set from {}...", wp.display());
-                let warm: serde_json::Value =
-                    serde_json::from_str(&std::fs::read_to_string(&wp)?)?;
-                let experts: Vec<(u32, u32)> = warm["experts"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|pair| {
-                        let arr = pair.as_array().unwrap();
-                        (arr[0].as_u64().unwrap() as u32, arr[1].as_u64().unwrap() as u32)
-                    })
-                    .collect();
-
-                let advised = mem_mgr.mlock_warm_set(&experts);
-                mem_mgr.set_warm_set(&experts);
-                eprintln!(
-                    "Warm set: {} experts, prefetched {:.1} GB",
-                    experts.len(),
-                    advised as f64 / 1e9
-                );
-            }
-
-            // Load co-occurrence predictor if available
-            let cooccur_path = model_path.join("cooccurrence.bin");
-            let cooccur = if calibrate.is_none() && cooccur_path.exists() {
-                match model::moe::CooccurrencePredictor::load(&cooccur_path) {
-                    Ok(p) => {
-                        eprintln!("Loaded co-occurrence predictor from {}", cooccur_path.display());
-                        Some(p)
-                    }
-                    Err(e) => {
-                        eprintln!("Warning: failed to load co-occurrence predictor: {}", e);
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-
-            // Set up calibration recorder if requested
             let recorder = calibrate.map(|_| {
-                let num_experts = args.num_experts;
+                let num_experts = rt.args.num_experts;
                 eprintln!("Calibration mode: recording routing decisions");
-                model::moe::CalibrationRecorder::new(args.num_hidden_layers, num_experts)
+                model::moe::CalibrationRecorder::new(rt.args.num_hidden_layers, num_experts)
             });
 
-            // Generate
-            if let Some(bits) = kv_quant_bits {
-                eprintln!("TurboQuant KV cache: {}-bit", bits);
-            }
-            // Speculation is off by default for Gemma4 (GPU eval window too short,
-            // prediction wastes GPU cycles). Use --speculate to force it on.
-            let speculate = if no_speculate || calibrate.is_some() {
-                false
-            } else if args.model_type() == crate::config::ModelType::Gemma4 {
-                false
-            } else {
-                true
-            };
-            eprintln!("Engine ready.\n");
-            if !speculate {
-                eprintln!("Speculative prediction: disabled");
-            }
             let max_tokens = calibrate.unwrap_or(max_tokens);
-            let (_output, recorder) = engine::generate(
-                &mut model,
-                &tokenizer,
-                &chat_prompt,
-                max_tokens,
-                temperature,
-                top_p,
-                &mem_mgr,
-                kv_quant_bits,
-                speculate,
-                cooccur,
+            let input_ids = rt.tokenizer.encode(&chat_prompt)?;
+
+            let stdout_cb = engine::StdoutStreamer::new();
+            let recorder = engine::generate_stream(
+                &mut rt.model,
+                &rt.tokenizer,
+                &input_ids,
+                engine::SamplingParams { max_tokens, temperature, top_p },
+                &rt.mem_mgr,
+                rt.kv_quant_bits,
+                rt.speculate,
+                rt.cooccur,
                 recorder,
+                stdout_cb.as_callback(),
             )?;
 
-            // Save calibration results
             if let Some(recorder) = recorder {
                 let predictor = recorder.build_predictor(12);
-                predictor.save(&cooccur_path)?;
-                eprintln!("Saved co-occurrence predictor to {}", cooccur_path.display());
+                predictor.save(&rt.cooccur_path)?;
+                eprintln!("Saved co-occurrence predictor to {}", rt.cooccur_path.display());
             }
+        }
+
+        Command::Serve {
+            model_path,
+            tokenizer_path,
+            host,
+            port,
+            default_max_tokens,
+            model_id,
+            warm_experts,
+            kv_quant_bits,
+            no_kv_quant,
+            no_speculate,
+            warm_set,
+        } => {
+            let kv_quant_bits = if no_kv_quant { None } else { kv_quant_bits };
+            let rt = runtime::load_runtime(&runtime::LoadOptions {
+                model_path,
+                tokenizer_path,
+                warm_experts,
+                warm_set,
+                kv_quant_bits,
+                no_speculate,
+                skip_cooccur: false,
+            })?;
+
+            server::run(rt, server::ServeOptions {
+                host,
+                port,
+                default_max_tokens,
+                model_id,
+            })?;
         }
     }
 
